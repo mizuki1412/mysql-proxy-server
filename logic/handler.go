@@ -89,25 +89,39 @@ func (h MyHandler) HandleOtherCommand(cmd byte, data []byte) error {
 	)
 }
 
-func (h *MyHandler) handleQuery(query string, args []any, binary bool) (*mysql.Result, error) {
+var selectAtAtRegexp = regexp.MustCompile("select +@@")
+
+func trimSQLComment(query string) string {
 	query = strings.TrimSpace(query)
-	// 去掉开头的注释
-	if strings.Index(query, "/*") >= 0 {
-		end := strings.Index(query, "*/")
-		query = query[end+2:]
+	for {
+		start := strings.Index(query, "/*")
+		if start < 0 {
+			break
+		}
+		end := strings.Index(query[start+2:], "*/")
+		if end < 0 {
+			break
+		}
+		query = query[:start] + query[start+2+end+2:]
 	}
+	return strings.TrimSpace(query)
+}
+
+func (h *MyHandler) handleQuery(query string, args []any, binary bool) (*mysql.Result, error) {
+	query = trimSQLComment(query)
 	query0 := query
-	query = strings.ToLower(query)
+	queryLower := strings.ToLower(query)
 	switch {
-	case strings.Index(query, "select") == 0, strings.Index(query, "show ") == 0:
+	case strings.HasPrefix(queryLower, "select"), strings.HasPrefix(queryLower, "show "):
 		var r *mysql.Resultset
 		var rows *sqlx.Rows
 		var err error
-		if regexp.MustCompile("select +@@").MatchString(query) {
-			if query[len(query)-1] == ';' {
-				query = query[:len(query)-1]
+		if selectAtAtRegexp.MatchString(queryLower) {
+			queryWork := queryLower
+			if queryWork[len(queryWork)-1] == ';' {
+				queryWork = queryWork[:len(queryWork)-1]
 			}
-			ps := strings.Split(query, ",")
+			ps := strings.Split(queryWork, ",")
 			fields := make([]string, 0, 5)
 			values := make([]any, 0, 5)
 			for _, v := range ps {
@@ -128,10 +142,8 @@ func (h *MyHandler) handleQuery(query string, args []any, binary bool) (*mysql.R
 					case "@@session.auto_increment_increment":
 						val = 1
 					case "@@character_set_client", "@@character_set_connection", "@@character_set_results", "@@character_set_server":
-						//val = "utf8mb4"
 						val = "utf8"
 					case "@@collation_server", "@@collation_connection":
-						//val = "utf8mb4_unicode_ci"
 						val = "utf8_general_ci"
 					case "@@interactive_timeout", "@@wait_timeout":
 						val = 28800
@@ -166,40 +178,51 @@ func (h *MyHandler) handleQuery(query string, args []any, binary bool) (*mysql.R
 			}
 			if len(fields) == 0 {
 				err = errors.New("no fields found")
+			} else {
+				r, err = mysql.BuildSimpleResultset(fields, [][]any{
+					values,
+				}, binary)
 			}
-			r, err = mysql.BuildSimpleResultset(fields, [][]any{
-				values,
-			}, binary)
 		} else {
 			query = h.replacePlaceholder(query0)
 			rows, err = h.Target.DBPool.Queryx(query, args...)
+			if err != nil {
+				logkit.Error(h.Title+" query error: ", slog.Any("msg", err.Error()))
+				return nil, err
+			}
+			defer rows.Close()
 			var ret []any
 			var rets [][]any
 			var columns []string
-			if err == nil {
-				defer rows.Close()
-				columns, err = rows.Columns()
-				for rows.Next() {
-					ret, err = rows.SliceScan()
-					if err != nil {
-						break
-					}
-					formated := make([]any, 0, len(ret))
-					for _, col := range ret {
-						formated = append(formated, h.convertGoValueToMysqlValue(col))
-					}
-					rets = append(rets, formated)
+			columns, err = rows.Columns()
+			if err != nil {
+				logkit.Error(h.Title+" columns error: ", slog.Any("msg", err.Error()))
+				return nil, err
+			}
+			for rows.Next() {
+				ret, err = rows.SliceScan()
+				if err != nil {
+					logkit.Error(h.Title+" SliceScan error: ", slog.Any("msg", err.Error()))
+					return nil, err
 				}
-				r, err = mysql.BuildSimpleResultset(columns, rets, binary)
+				formated := make([]any, 0, len(ret))
+				for _, col := range ret {
+					formated = append(formated, h.convertGoValueToMysqlValue(col))
+				}
+				rets = append(rets, formated)
+			}
+			if err = rows.Err(); err != nil {
+				logkit.Error(h.Title+" rows iteration error: ", slog.Any("msg", err.Error()))
+				return nil, err
+			}
+			r, err = mysql.BuildSimpleResultset(columns, rets, binary)
+			if err != nil {
+				logkit.Error(h.Title+" BuildSimpleResultset error: ", slog.Any("msg", err.Error()))
+				return nil, err
 			}
 		}
-		if err != nil {
-			logkit.Error(h.Title+" query error: ", slog.Any("msg", err.Error()))
-			return nil, err
-		} else {
-			return mysql.NewResult(r), nil
-		}
-	case strings.Index(query, "insert") == 0:
+		return mysql.NewResult(r), nil
+	case strings.HasPrefix(queryLower, "insert"):
 		res := mysql.NewResultReserveResultset(0)
 		query = h.replacePlaceholder(query0)
 		logkit.Debug(h.Title+" insert", slog.Any("sql", query))
@@ -207,24 +230,20 @@ func (h *MyHandler) handleQuery(query string, args []any, binary bool) (*mysql.R
 		if err != nil {
 			return nil, err
 		}
-		//ri, err := r.LastInsertId()
-		//res.InsertId = cast.ToUint64(ri)
-		//logkit.Debug(query, slog.Any("ret-id", ri))
 		ri, _ := r.RowsAffected()
 		res.AffectedRows = uint64(ri)
 		return res, nil
-	case strings.Index(query, "delete") == 0,
-		strings.Index(query, "update") == 0,
-		strings.Index(query, "replace") == 0,
-		query == "rollback", query == "commit",
-		query == "begin", query == "start transaction",
-		strings.Index(query, "set autocommit") == 0:
+	case strings.HasPrefix(queryLower, "delete"),
+		strings.HasPrefix(queryLower, "update"),
+		strings.HasPrefix(queryLower, "replace"),
+		queryLower == "rollback", queryLower == "commit",
+		queryLower == "begin", queryLower == "start transaction",
+		strings.HasPrefix(queryLower, "set autocommit"):
 		res := mysql.NewResultReserveResultset(0)
-		if strings.Index(query, "set autocommit") == 0 {
-			if strings.LastIndex(query, "1") >= 0 {
+		if strings.HasPrefix(queryLower, "set autocommit") {
+			if strings.LastIndex(queryLower, "1") >= 0 {
 				return res, nil
-			} else if strings.LastIndex(query, "0") >= 0 {
-				// todo 暂不支持autocommit修改
+			} else if strings.LastIndex(queryLower, "0") >= 0 {
 				query0 = "begin"
 			} else {
 				logkit.Error(h.Title + "autocommit error 【" + query + "】")
@@ -241,10 +260,9 @@ func (h *MyHandler) handleQuery(query string, args []any, binary bool) (*mysql.R
 		ri, _ := r.RowsAffected()
 		res.AffectedRows = uint64(ri)
 		return res, nil
-	case strings.Index(query, "set ") == 0:
+	case strings.HasPrefix(queryLower, "set "):
 		res := mysql.NewResultReserveResultset(0)
 		return res, nil
-		// todo create
 	default:
 		logkit.Error(h.Title + "invalid query: " + query0)
 		return nil, fmt.Errorf("invalid query %s", query0)
@@ -254,15 +272,27 @@ func (h *MyHandler) handleQuery(query string, args []any, binary bool) (*mysql.R
 func (h MyHandler) replacePlaceholder(sql string) string {
 	switch h.Target.Driver {
 	case DriverPostgres, DriverKingbase:
-		// 替换?为$
 		k := 1
 		var builder strings.Builder
+		inString := false
+		var stringChar byte
 		for i := 0; i < len(sql); i++ {
-			if sql[i] == '?' {
-				builder.WriteString(fmt.Sprintf("$%d", k))
-				k++
-			} else {
+			if inString {
 				builder.WriteByte(sql[i])
+				if sql[i] == stringChar && (i+1 >= len(sql) || sql[i+1] != stringChar) {
+					inString = false
+				}
+			} else {
+				if sql[i] == '\'' || sql[i] == '"' {
+					inString = true
+					stringChar = sql[i]
+					builder.WriteByte(sql[i])
+				} else if sql[i] == '?' {
+					builder.WriteString(fmt.Sprintf("$%d", k))
+					k++
+				} else {
+					builder.WriteByte(sql[i])
+				}
 			}
 		}
 		return builder.String()
