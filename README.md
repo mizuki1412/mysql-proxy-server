@@ -66,7 +66,7 @@ GOOS=linux GOARCH=amd64 go build -o mysql-proxy-server .
 | db | 金仓数据库名 |
 | schema | 默认 schema，等价于后端 `search_path`；客户端执行 `use <schema>` 也可动态切换 |
 | timezone | 可选，如 `Asia/Shanghai`，影响 timestamptz 类型读取的时区，不填使用金仓默认 |
-| ip / port / username / password | 金仓连接信息；password 含空格时需用单引号包裹写法 |
+| ip / port / username / password | 金仓连接信息；值中的空格/引号等特殊字符自动转义 |
 
 ### 启动与验证
 
@@ -133,14 +133,15 @@ COM_QUERY、COM_STMT_PREPARE / EXECUTE / CLOSE / SEND_LONG_DATA / RESET、COM_PI
 | `select @@xxx`（连接 bootstrap 查询） | 内置变量表应答（character_set_*、sql_mode、transaction_isolation、wait_timeout 等） |
 | `select version()` | 应答 `8.0.11`（与握手版本号一致） |
 | `set names / sql_mode / charset ...` | 吞掉并应答 OK（金仓可能无法解析，不阻断客户端连接流程） |
-| `set autocommit=1/0` | 真实映射：0 → 后端 `begin`；1 → 若有未提交事务则 `commit` |
-| `begin / start transaction / commit / rollback / savepoint` | 原样透传金仓执行 |
+| `set autocommit=1/0` | 真实映射：0 → 后端 `begin`；1 → 若有未提交事务则 `commit`；支持多变量语句（`set names utf8, autocommit=1`） |
+| `set session transaction isolation level ...` | 映射为后端 `set default_transaction_isolation`（read uncommitted 降级为 read committed）；映射失败不影响应答 OK |
+| `begin / start transaction / commit / rollback / savepoint` | 原样透传金仓执行；事务中的 `begin` 先补 `commit` 再开新事务（对齐 MySQL 隐式提交语义） |
 | `select last_insert_id()` | 应答会话内最近一次 insert 的自增 id |
 | `use <schema>` | 映射为后端 `set search_path to <schema>` |
 
 ### 事务模型
 
-每个客户端连接与一条后端物理连接**一对一绑定**（连接池上限 1），因此文本协议的 `begin/commit/rollback` 与后续语句始终落在同一条金仓连接上，事务语义正确。代价是单个客户端连接内部没有并发（MySQL 协议本身也是一连接一会话，行为一致）。
+每个客户端连接与一条后端物理连接**一对一绑定**（会话建立时显式取出、独占到断开），因此文本协议的 `begin/commit/rollback` 与后续语句始终落在同一条金仓连接上，事务语义正确。后端断线时该会话的后续操作直接报错，而不是被连接池静默重连——避免"commit 返回 OK 但事务实际已回滚"的静默数据丢失。代价是单个客户端连接内部没有并发（MySQL 协议本身也是一连接一会话，行为一致）。
 
 ### 自增主键（LAST_INSERT_ID / getGeneratedKeys）
 
@@ -163,6 +164,10 @@ insert 执行时代理会为有自增主键的表自动追加 `RETURNING <主键
 - **认证仅 mysql_native_password**，单账号（配置文件里的 host.username/password）
 - bigint 自增主键同样支持（代理自行解析 RETURNING 结果），但 `REPLACE`、`INSERT ... SELECT` 等不带 RETURNING 的路径拿不到 insert_id
 - 极少数依赖 prepare 元数据强校验的客户端在金仓拒绝预编译的语句上会退化为文本协议行为
+- **预编译路径不拦截模拟查询**：`select version()`、`select last_insert_id()` 走 COM_STMT_PREPARE 且金仓能预编译时，由金仓真实执行（返回金仓自身的版本号/自增值），与文本协议路径的代理模拟应答（`8.0.11`、代理会话缓存）不一致；`select @@xxx` 因金仓拒绝预编译会自动回退文本路径，不受影响
+- **结果集全量内存**：查询结果一次性读入内存再编码为 MySQL 协议包（go-mysql 库限制），超大结果集会占用较多内存，无流式输出
+- **错误码不映射**：后端（金仓/PG）错误原样透传为 `ER_UNKNOWN_ERROR` + 原始错误文本，SQLState/MySQL 错误码丢失，依赖错误码的驱动异常翻译、重试判定会退化
+- **后端连接建立无超时**：会话建立时的 `Ping` 未设超时，后端不可达时会挂到 TCP 层超时（可达数十秒），期间该客户端建连阻塞
 
 ## 开发
 

@@ -46,9 +46,13 @@ func handleConn(c net.Conn, host *Host, target Target) {
 			logkit.Error("handleConn panic", slog.Any("recover", r))
 		}
 	}()
-	title := fmt.Sprintf("【%d-%s】【%d-%s】", host.Port, target.Db, index.Load(), c.RemoteAddr().(*net.TCPAddr).IP)
+	// panic 或异常退出时也必须关闭客户端连接，否则 socket 泄漏
+	defer c.Close()
+	id := index.Add(1)
+	title := fmt.Sprintf("【%d-%s】【%d-%s】", host.Port, target.Db, id, c.RemoteAddr().(*net.TCPAddr).IP)
 	target = OpenDBConnection(title, target)
 	defer target.DBPool.Close()
+	defer target.DBConn.Close()
 	authHandler := server.NewInMemoryAuthenticationHandler(mysql.AUTH_NATIVE_PASSWORD)
 	if err := authHandler.AddUser(host.Username, host.Password); err != nil {
 		panic(exception.New(err.Error()))
@@ -60,12 +64,11 @@ func handleConn(c net.Conn, host *Host, target Target) {
 		nil, nil).NewCustomizedConn(c, authHandler, &MyHandler{
 		Target: target,
 		Title:  title,
-		state:  &sessionState{},
+		state:  &sessionState{conn: target.DBConn},
 	})
 	if err != nil {
 		panic(exception.New(err.Error()))
 	}
-	index.Add(1)
 	// as long as the client keeps sending commands, keep handling them
 	for {
 		if err := conn.HandleCommand(); err != nil {

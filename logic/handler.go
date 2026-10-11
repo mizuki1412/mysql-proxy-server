@@ -16,7 +16,6 @@ import (
 	"github.com/example/go-frame/pkg/service/logkit"
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/replication"
-	"github.com/jmoiron/sqlx"
 	"github.com/spf13/cast"
 )
 
@@ -51,6 +50,7 @@ var sessionVars = map[string]any{
 
 // 会话级状态，一个客户端连接一份
 type sessionState struct {
+	conn         *sql.Conn         // 会话独占的后端物理连接，断开即报错，杜绝事务静默丢失
 	lastInsertID uint64            // 最近一次 insert 的自增 id，供 last_insert_id() 应答
 	inTx         bool              // begin/autocommit=0 之后处于事务中
 	pkCache      map[string]string // 表名 -> 自增主键列
@@ -100,7 +100,7 @@ func (h *MyHandler) HandleStmtPrepare(query string) (int, int, any, error) {
 	columns := 0
 	if hasPrefix(lower, backendPreparablePrefixes) {
 		rewritten := h.replacePlaceholders(querySql)
-		st, err := h.Target.DBPool.Preparex(rewritten)
+		st, err := h.state.conn.PrepareContext(context.Background(), rewritten)
 		if err == nil {
 			p, c := h.probePrepareMetadata(rewritten)
 			if p >= 0 {
@@ -121,23 +121,19 @@ func (h *MyHandler) HandleStmtPrepare(query string) (int, int, any, error) {
 // preparedStmt 后端预编译语句，作为 COM_STMT_PREPARE/EXECUTE/CLOSE 之间传递的 context。
 // database/sql 不暴露预编译元数据，也拿不到原始 SQL，这里自己包装。
 type preparedStmt struct {
-	st  *sqlx.Stmt
+	st  *sql.Stmt
 	sql string // 占位符改写后的 SQL
 }
 
-// probePrepareMetadata 通过底层驱动连接预编译同一语句，读取参数个数与结果列数。
-// 独立于 Preparex 多一次 describe 往返（驱动接口不暴露这些元数据）
+// probePrepareMetadata 通过绑定的后端连接预编译同一语句，读取参数个数与结果列数。
+// 独立多一次 prepare 往返（驱动接口不暴露这些元数据）
 func (h *MyHandler) probePrepareMetadata(rewritten string) (params, columns int) {
 	params, columns = -1, 0
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	dbConn, err := h.Target.DBPool.Conn(ctx)
-	if err != nil {
-		return
-	}
-	defer dbConn.Close()
-	_ = dbConn.Raw(func(driverConn any) error {
+	_ = h.state.conn.Raw(func(driverConn any) error {
 		var dst driver.Stmt
+		var err error
 		if pcc, ok := driverConn.(driver.ConnPrepareContext); ok {
 			dst, err = pcc.PrepareContext(ctx, rewritten)
 		} else if pc, ok := driverConn.(driver.Conn); ok {
@@ -223,7 +219,7 @@ func (h *MyHandler) HandleOtherCommand(cmd byte, data []byte) error {
 func (h *MyHandler) resetSession() {
 	h.state.lastInsertID = 0
 	if h.state.inTx {
-		if _, err := h.Target.DBPool.Exec("rollback"); err != nil {
+		if _, err := h.state.conn.ExecContext(context.Background(), "rollback"); err != nil {
 			logkit.Error(h.Title + " rollback on reset: " + err.Error())
 		}
 		h.state.inTx = false
@@ -253,7 +249,7 @@ func (h *MyHandler) execute(querySql, lower string, args []any, binary bool) (*m
 		if res, handled, err := h.fakeSelectResult(lower, binary); handled {
 			return res, err
 		}
-		rows, err := h.Target.DBPool.Queryx(h.replacePlaceholders(querySql), args...)
+		rows, err := h.state.conn.QueryContext(context.Background(), h.replacePlaceholders(querySql), args...)
 		if err != nil {
 			logkit.Error(h.Title + " query error 【" + querySql + "】" + err.Error())
 			return nil, err
@@ -271,7 +267,7 @@ func (h *MyHandler) execute(querySql, lower string, args []any, binary bool) (*m
 		return h.handleSet(lower)
 	default:
 		// update/delete/replace/DDL(analyze/optimize/flush/grant...) 等一律透传后端执行
-		r, err := h.Target.DBPool.Exec(h.replacePlaceholders(querySql), args...)
+		r, err := h.state.conn.ExecContext(context.Background(), h.replacePlaceholders(querySql), args...)
 		if err != nil {
 			logkit.Error(h.Title + " exec error 【" + querySql + "】" + err.Error())
 			return nil, err
@@ -284,14 +280,14 @@ func (h *MyHandler) execute(querySql, lower string, args []any, binary bool) (*m
 func (h *MyHandler) execPreparedStmt(p *preparedStmt, args []any) (*mysql.Result, error) {
 	lower := strings.ToLower(p.sql)
 	if hasPrefix(lower, queryPrefixes) {
-		rows, err := p.st.Queryx(args...)
+		rows, err := p.st.QueryContext(context.Background(), args...)
 		if err != nil {
 			logkit.Error(h.Title + " stmt query error 【" + p.sql + "】" + err.Error())
 			return nil, err
 		}
 		return h.buildResultsetFromRows(rows, true)
 	}
-	r, err := p.st.Exec(args...)
+	r, err := p.st.ExecContext(context.Background(), args...)
 	if err != nil {
 		logkit.Error(h.Title + " stmt exec error 【" + p.sql + "】" + err.Error())
 		return nil, err
@@ -300,7 +296,7 @@ func (h *MyHandler) execPreparedStmt(p *preparedStmt, args []any) (*mysql.Result
 }
 
 // buildResultsetFromRows 把后端查询结果转成 MySQL 协议结果集
-func (h *MyHandler) buildResultsetFromRows(rows *sqlx.Rows, binary bool) (*mysql.Result, error) {
+func (h *MyHandler) buildResultsetFromRows(rows *sql.Rows, binary bool) (*mysql.Result, error) {
 	defer rows.Close()
 	columns, err := rows.Columns()
 	if err != nil {
@@ -308,12 +304,16 @@ func (h *MyHandler) buildResultsetFromRows(rows *sqlx.Rows, binary bool) (*mysql
 	}
 	rets := make([][]any, 0, 16)
 	for rows.Next() {
-		ret, err := rows.SliceScan()
-		if err != nil {
+		vals := make([]any, len(columns))
+		ptrs := make([]any, len(columns))
+		for i := range ptrs {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
 			return nil, err
 		}
-		formated := make([]any, 0, len(ret))
-		for _, col := range ret {
+		formated := make([]any, 0, len(vals))
+		for _, col := range vals {
 			formated = append(formated, h.convertGoValueToMysqlValue(col))
 		}
 		rets = append(rets, formated)
@@ -344,72 +344,119 @@ func (h *MyHandler) fillExecResult(r sql.Result) (*mysql.Result, error) {
 // ---------- 事务 / autocommit ----------
 
 func (h *MyHandler) handleTx(querySql, lower string) (*mysql.Result, error) {
-	// 客户端连接与后端连接是一对一绑定（见 OpenDBConnection），
-	// 文本 begin/commit/rollback 因此落在同一条物理连接上
-	if _, err := h.Target.DBPool.Exec(querySql); err != nil {
-		logkit.Error(h.Title + " tx error 【" + querySql + "】" + err.Error())
-		return nil, err
+	// 客户端连接与后端物理连接一对一绑定（sessionState.conn），
+	// begin/commit/rollback 因此始终落在同一条物理连接上
+	exec := func(sql string) error {
+		if _, err := h.state.conn.ExecContext(context.Background(), sql); err != nil {
+			logkit.Error(h.Title + " tx error 【" + sql + "】" + err.Error())
+			return err
+		}
+		return nil
 	}
 	switch {
 	case strings.HasPrefix(lower, "begin"), strings.HasPrefix(lower, "start transaction"):
+		// MySQL 语义：事务中的 BEGIN 隐式提交当前事务再开新事务；
+		// PG 系只会 WARNING 并继续同一事务，这里先补 commit 对齐
+		if h.state.inTx {
+			if err := exec("commit"); err != nil {
+				return nil, err
+			}
+			h.state.inTx = false
+		}
+		if err := exec(querySql); err != nil {
+			return nil, err
+		}
 		h.state.inTx = true
 	case strings.HasPrefix(lower, "commit"):
+		if err := exec(querySql); err != nil {
+			return nil, err
+		}
 		h.state.inTx = false
 	case strings.HasPrefix(lower, "rollback") && !strings.HasPrefix(lower, "rollback to"):
 		// rollback to savepoint 不结束事务
+		if err := exec(querySql); err != nil {
+			return nil, err
+		}
 		h.state.inTx = false
+	default:
+		if err := exec(querySql); err != nil {
+			return nil, err
+		}
 	}
 	return mysql.NewResultReserveResultset(0), nil
 }
 
+var reSetIsolation = regexp.MustCompile(`(?:@@session\.|@@global\.|session |global )?transaction\s+isolation\s+level\s+(read uncommitted|read committed|repeatable read|serializable)`)
+
 func (h *MyHandler) handleSet(lower string) (*mysql.Result, error) {
-	// autocommit 需要真实映射到后端事务，其余 SET（names/sql_mode/...）
-	// 金仓侧可能无法解析，统一吞掉并应答 OK，保证客户端连接流程不被打断
-	if on, matched := parseAutocommitValue(lower); matched {
+	// autocommit 需要真实映射到后端事务，隔离级别映射为后端会话默认值；
+	// 其余 SET（names/sql_mode/...）金仓侧可能无法解析，统一吞掉并应答 OK，
+	// 保证客户端连接流程不被打断
+	matched := false
+	if on, ok := parseAutocommitValue(lower); ok {
+		matched = true
 		if on {
 			if h.state.inTx {
-				if _, err := h.Target.DBPool.Exec("commit"); err != nil {
+				if _, err := h.state.conn.ExecContext(context.Background(), "commit"); err != nil {
 					return nil, err
 				}
 				h.state.inTx = false
 			}
 		} else if !h.state.inTx {
-			if _, err := h.Target.DBPool.Exec("begin"); err != nil {
+			if _, err := h.state.conn.ExecContext(context.Background(), "begin"); err != nil {
 				return nil, err
 			}
 			h.state.inTx = true
 		}
-	} else {
+	}
+	if m := reSetIsolation.FindStringSubmatch(lower); m != nil {
+		matched = true
+		level := m[1]
+		// PG 系不支持 read uncommitted（脏读），降级为 read committed
+		if level == "read uncommitted" {
+			level = "read committed"
+		}
+		// 映射为会话默认隔离级别，只影响后续事务，与 MySQL SET SESSION 语义一致
+		if _, err := h.state.conn.ExecContext(context.Background(),
+			"set default_transaction_isolation = '"+level+"'"); err != nil {
+			// 失败仍应答 OK，避免打断客户端连接流程
+			logkit.Error(h.Title + " set isolation failed: " + err.Error())
+		}
+	}
+	if !matched {
 		logkit.Debug(h.Title + " set(ignored): " + lower)
 	}
 	return mysql.NewResultReserveResultset(0), nil
 }
 
-// parseAutocommitValue 解析 set [@@session.|session|global] autocommit = x
+// parseAutocommitValue 解析 set [@@session.|session|global] autocommit = x，
+// 兼容多变量赋值语句（set names utf8, autocommit=1），多个 autocommit 取最后一个
 func parseAutocommitValue(lower string) (on bool, matched bool) {
 	s := strings.TrimSpace(strings.TrimPrefix(lower, "set"))
-	s = strings.TrimSpace(s)
-	s = strings.TrimPrefix(s, "@@session.")
-	s = strings.TrimPrefix(s, "@@global.")
-	s = strings.TrimPrefix(s, "@@")
-	s = strings.TrimPrefix(s, "session ")
-	s = strings.TrimPrefix(s, "global ")
-	s = strings.TrimSpace(s)
-	if !strings.HasPrefix(s, "autocommit") {
-		return false, false
+	for _, seg := range strings.Split(s, ",") {
+		v := strings.TrimSpace(seg)
+		v = strings.TrimPrefix(v, "@@session.")
+		v = strings.TrimPrefix(v, "@@global.")
+		v = strings.TrimPrefix(v, "@@")
+		v = strings.TrimPrefix(v, "session ")
+		v = strings.TrimPrefix(v, "global ")
+		v = strings.TrimSpace(v)
+		if !strings.HasPrefix(v, "autocommit") {
+			continue
+		}
+		v = strings.TrimSpace(strings.TrimPrefix(v, "autocommit"))
+		if !strings.HasPrefix(v, "=") {
+			continue
+		}
+		v = strings.TrimSpace(v[1:])
+		switch v {
+		case "1", "on", "true", "default":
+			on, matched = true, true
+		case "0", "off", "false":
+			on, matched = false, true
+		}
 	}
-	s = strings.TrimSpace(strings.TrimPrefix(s, "autocommit"))
-	if !strings.HasPrefix(s, "=") {
-		return false, false
-	}
-	s = strings.TrimSpace(s[1:])
-	switch s {
-	case "1", "on", "true", "default":
-		return true, true
-	case "0", "off", "false":
-		return false, true
-	}
-	return false, false
+	return on, matched
 }
 
 func (h *MyHandler) handleUse(querySql string) (*mysql.Result, error) {
@@ -426,7 +473,7 @@ func (h *MyHandler) handleUse(querySql string) (*mysql.Result, error) {
 	}
 	switch h.Target.Driver {
 	case DriverKingbase, DriverPostgres:
-		if _, err := h.Target.DBPool.Exec("set search_path to " + schema); err != nil {
+		if _, err := h.state.conn.ExecContext(context.Background(), "set search_path to "+schema); err != nil {
 			return nil, err
 		}
 		// schema 切换后自增主键缓存作废
@@ -527,13 +574,14 @@ func (h *MyHandler) handleInsert(querySql, lower string, args []any) (*mysql.Res
 		pk = h.autoIncrementColumn(table)
 	}
 	if pk != "" && !strings.Contains(lower, "returning") {
-		rows, err := h.Target.DBPool.Queryx(rewritten+" RETURNING "+quoteIdent(pk), args...)
+		rows, err := h.state.conn.QueryContext(context.Background(),
+			rewritten+" RETURNING "+quoteIdent(pk), args...)
 		if err == nil {
 			return h.buildInsertReturningResult(rows)
 		}
 		logkit.Error(h.Title + " insert with returning error, fallback: " + err.Error())
 	}
-	r, err := h.Target.DBPool.Exec(rewritten, args...)
+	r, err := h.state.conn.ExecContext(context.Background(), rewritten, args...)
 	if err != nil {
 		logkit.Error(h.Title + " exec error 【" + querySql + "】" + err.Error())
 		return nil, err
@@ -542,22 +590,20 @@ func (h *MyHandler) handleInsert(querySql, lower string, args []any) (*mysql.Res
 }
 
 // buildInsertReturningResult 读取 RETURNING 结果：第一行为自增 id，行数为影响行数
-func (h *MyHandler) buildInsertReturningResult(rows *sqlx.Rows) (*mysql.Result, error) {
+func (h *MyHandler) buildInsertReturningResult(rows *sql.Rows) (*mysql.Result, error) {
 	defer rows.Close()
 	res := mysql.NewResultReserveResultset(0)
 	first := true
 	for rows.Next() {
-		ret, err := rows.SliceScan()
-		if err != nil {
+		var val any
+		if err := rows.Scan(&val); err != nil {
 			return nil, err
 		}
 		res.AffectedRows++
 		if first {
-			if len(ret) > 0 {
-				if id, ok := parseIDValue(ret[0]); ok {
-					res.InsertId = id
-					h.state.lastInsertID = id
-				}
+			if id, ok := parseIDValue(val); ok {
+				res.InsertId = id
+				h.state.lastInsertID = id
 			}
 			first = false
 		}
@@ -593,13 +639,13 @@ func (h *MyHandler) autoIncrementColumn(table string) string {
 	}
 	var col string
 	// 金仓的兼容实现里 information_schema 列名不一定齐全，逐级降级
-	err := h.Target.DBPool.QueryRow(
+	err := h.state.conn.QueryRowContext(context.Background(),
 		`SELECT column_name FROM information_schema.columns
 		 WHERE table_schema = current_schema() AND lower(table_name) = lower($1)
 		   AND (column_default LIKE 'nextval%' OR is_identity = 'YES' OR upper(extra) = 'AUTO_INCREMENT')
 		 ORDER BY ordinal_position LIMIT 1`, table).Scan(&col)
 	if err != nil {
-		err2 := h.Target.DBPool.QueryRow(
+		err2 := h.state.conn.QueryRowContext(context.Background(),
 			`SELECT column_name FROM information_schema.columns
 			 WHERE table_schema = current_schema() AND lower(table_name) = lower($1)
 			   AND column_default LIKE 'nextval%'
@@ -704,23 +750,31 @@ func scanPlaceholders(query string, repl func(n int) string) (string, int) {
 			b.WriteString(query[i:j])
 			i = j
 		case c == '-' && i+1 < len(query) && query[i+1] == '-':
-			j := strings.IndexByte(query[i:], '\n')
-			if j < 0 {
-				j = len(query) - i
+			// MySQL 语义：-- 后必须跟空白才是注释，否则是两个减号（1--2 为减负数）；
+			// PG 语义不区分，会把 1--2 当注释吞掉，这里改写成 "1- -2" 保持两侧行为一致
+			if i+2 < len(query) && (query[i+2] == ' ' || query[i+2] == '\t' || query[i+2] == '\r' || query[i+2] == '\n') {
+				j := strings.IndexByte(query[i:], '\n')
+				if j < 0 {
+					j = len(query) - i
+				} else {
+					j++ // 含换行
+				}
+				b.WriteString(query[i : i+j])
+				i += j
 			} else {
-				j++ // 含换行
+				b.WriteString("- -")
+				i += 2
 			}
-			b.WriteString(query[i : i+j])
-			i += j
 		case c == '#':
+			// MySQL 的 # 行注释，金仓/PG 不识别，替换为空白占位（保留换行）
 			j := strings.IndexByte(query[i:], '\n')
 			if j < 0 {
-				j = len(query) - i
+				b.WriteByte(' ')
+				i = len(query)
 			} else {
-				j++
+				b.WriteString(" \n")
+				i += j + 1
 			}
-			b.WriteString(query[i : i+j])
-			i += j
 		case c == '/' && i+1 < len(query) && query[i+1] == '*':
 			j := strings.Index(query[i+2:], "*/")
 			if j < 0 {

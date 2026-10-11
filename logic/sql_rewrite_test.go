@@ -16,7 +16,10 @@ func TestScanPlaceholdersReplace(t *testing.T) {
 		{`select * from t where name="a?b" and id=?`, `select * from t where name="a?b" and id=$1`, 1},
 		{"select `a?b` from t where id=?", "select `a?b` from t where id=$1", 1},
 		{"-- comment ?\nselect * from t where id=?", "-- comment ?\nselect * from t where id=$1", 1},
-		{"select 1 # comment ?\n, ?+1", "select 1 # comment ?\n, $1+1", 1},
+		{"select 1 # comment ?\n, ?+1", "select 1  \n, $1+1", 1},
+		{"select 1 # comment to end ?", "select 1  ", 0},
+		{"select 1--2", "select 1- -2", 0},
+		{"select ?--2", "select $1- -2", 1},
 		{"/* ? */ select ?", "/* ? */ select $1", 1},
 		{"select * from t where note like '%?%'", "select * from t where note like '%?%'", 0},
 	}
@@ -80,6 +83,8 @@ func TestParseAutocommitValue(t *testing.T) {
 		{"set autocommit = off", false, true},
 		{"set @@session.autocommit=1", true, true},
 		{"set session autocommit=on", true, true},
+		{"set names utf8, autocommit=1", true, true},
+		{"set autocommit=0, autocommit=1", true, true},
 		{"set names utf8mb4", false, false},
 		{"set sql_mode='x'", false, false},
 	}
