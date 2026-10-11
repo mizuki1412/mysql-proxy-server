@@ -2,15 +2,18 @@ package logic
 
 import (
 	"fmt"
+	"log/slog"
+	"net"
+	"sync/atomic"
+
 	"github.com/example/go-frame/pkg/class/exception"
 	c2 "github.com/example/go-frame/pkg/library/c"
 	"github.com/example/go-frame/pkg/service/logkit"
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/server"
-	"net"
 )
 
-var index = 1
+var index atomic.Uint64
 
 func Main() {
 	for _, e := range ConfigBean.Pair {
@@ -38,7 +41,12 @@ func Main() {
 
 // 处理一个连接一个客户端
 func handleConn(c net.Conn, host *Host, target Target) {
-	title := fmt.Sprintf("【%d-%s】【%d-%s】", host.Port, target.Db, index, c.RemoteAddr().(*net.TCPAddr).IP)
+	defer func() {
+		if r := recover(); r != nil {
+			logkit.Error("handleConn panic", slog.Any("recover", r))
+		}
+	}()
+	title := fmt.Sprintf("【%d-%s】【%d-%s】", host.Port, target.Db, index.Load(), c.RemoteAddr().(*net.TCPAddr).IP)
 	target = OpenDBConnection(title, target)
 	defer target.DBPool.Close()
 	authHandler := server.NewInMemoryAuthenticationHandler(mysql.AUTH_NATIVE_PASSWORD)
@@ -57,7 +65,7 @@ func handleConn(c net.Conn, host *Host, target Target) {
 	if err != nil {
 		panic(exception.New(err.Error()))
 	}
-	index++
+	index.Add(1)
 	// as long as the client keeps sending commands, keep handling them
 	for {
 		if err := conn.HandleCommand(); err != nil {
