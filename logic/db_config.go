@@ -7,10 +7,10 @@ import (
 	"log/slog"
 	"strings"
 
-	"github.com/example/go-frame/pkg/class/exception"
-	"github.com/example/go-frame/pkg/library/jsonkit"
-	"github.com/example/go-frame/pkg/service/logkit"
 	"github.com/jmoiron/sqlx"
+	"github.com/mizuki1412/go-frame/pkg/class/exception"
+	"github.com/mizuki1412/go-frame/pkg/library/jsonkit"
+	"github.com/mizuki1412/go-frame/pkg/service/logkit"
 )
 
 type DBConfig struct {

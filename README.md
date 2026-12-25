@@ -179,4 +179,4 @@ GOOS=linux go vet ./...
 
 `./mysql-proxy-server test` 运行内置的连通性示例（`logic.ClientExample`）。
 
-依赖说明：协议服务端基于 [go-mysql-org/go-mysql](https://github.com/go-mysql-org/go-mysql)；go-frame 为本地 workspace 依赖（见 go.work），`go mod tidy` 在此 workspace 结构下不可直接使用。
+依赖说明：协议服务端基于 [go-mysql-org/go-mysql](https://github.com/go-mysql-org/go-mysql)；go-frame 为远程依赖（`github.com/mizuki1412/go-frame v1.1.0`），go.work 已移除。

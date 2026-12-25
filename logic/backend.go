@@ -6,11 +6,11 @@ import (
 	"net"
 	"sync/atomic"
 
-	"github.com/example/go-frame/pkg/class/exception"
-	c2 "github.com/example/go-frame/pkg/library/c"
-	"github.com/example/go-frame/pkg/service/logkit"
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/server"
+	"github.com/mizuki1412/go-frame/pkg/class/exception"
+	c2 "github.com/mizuki1412/go-frame/pkg/library/c"
+	"github.com/mizuki1412/go-frame/pkg/service/logkit"
 )
 
 var index atomic.Uint64

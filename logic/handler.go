@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/example/go-frame/pkg/service/logkit"
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/replication"
+	"github.com/mizuki1412/go-frame/pkg/service/logkit"
 	"github.com/spf13/cast"
 )
 

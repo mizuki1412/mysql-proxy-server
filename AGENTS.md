@@ -5,7 +5,7 @@
 - Go 1.27（module `mizuki/project/mysql-proxy-server`）
 - MySQL 协议服务端：go-mysql-org/go-mysql v1.16.0
 - 后端驱动：kingbase-go-driver v1.0.0（人大金仓，PG 协议系）、lib/pq v1.12.3（postgres）
-- SQL 构建：jmoiron/sqlx v1.4.0；CLI：cobra；本地框架依赖 go-frame（见下方 Gotchas）
+- SQL 构建：jmoiron/sqlx v1.4.0；CLI：cobra；框架依赖 go-frame（见下方 Gotchas）
 - 测试：`testing` 标准库（仅 logic 包单测）
 
 ## 常用命令
@@ -31,9 +31,8 @@ gofmt -w logic/           # 格式化（仓库磁盘文件为 LF）
 
 **禁止事项：**
 
-- 禁止运行 `go mod tidy`（go.work 引用本地 go-frame，会破坏依赖）
 - 禁止把密码写入日志/异常信息：DSN 值必须经 `dsnQuoteValue` 转义，日志输出用 `maskedTarget` 脱敏
-- 禁止引入 go-core-kit 依赖（已迁移至 `github.com/example/go-frame/pkg/...`，注意 `pkg/` 前缀）
+- 禁止引入 go-core-kit 依赖（已迁移至 `github.com/mizuki1412/go-frame/pkg/...`，注意 `pkg/` 前缀）
 - 禁止在 handler 中 panic 处理 SQL 错误——错误经 `logkit.Error` 记录后 return，由协议层转 ERR 包
 
 **代码风格：** 注释与日志用中文，与现有文件一致；导入分组 stdlib 在前；错误日志格式 `logkit.Error(h.Title + " xxx error 【" + sql + "】" + err.Error())`。
@@ -62,27 +61,8 @@ dist/                    构建产物与部署脚本
 ## 注意事项（Gotchas）
 
 - **平台限制**：kingbase-go-driver 在 Windows 原生不可编译——build/vet 必须 `GOOS=linux`；但 `go test ./logic/` 在 Windows 原生可跑（logic 包不触发驱动编译）
-- **go.work**：引用本地 `../../scaffold/go-frame`（`github.com/example/go-frame`），没有网络拉取；`go mod tidy` 不可用
+- **依赖**：go-frame 已迁移至远程依赖 `github.com/mizuki1412/go-frame v1.1.0`，go.work 已删除；`go mod tidy` 可正常使用
 - **行尾**：仓库 `core.autocrlf=true`，磁盘保持 LF；gofmt 会对 CRLF 文件整文件报 diff，用 `gofmt -w` 归一
 - **事务语义**：事务中的 `BEGIN` 需先补 `commit`（MySQL 隐式提交，PG 系只会 WARNING）；`read uncommitted` 需降级为 `read committed`
 - **多远程**：git 有 origin(GitHub)/gitee/atom 三个远程，推送前确认目标
 - 配置文件 `data.json` 里 host.username/password 是**客户端登录代理**的凭据（单账号），target.* 才是金仓连接信息
-
-## Agent Rules
-
-### Core Rules
-
-- Always re-read the target file immediately before making any edit. Never rely on previously cached or summarized content when modifying code.
-- Make only the minimal changes explicitly requested. Do not refactor, optimize, or modify unrelated code.
-- Follow existing project conventions for naming, formatting, and architecture.
-
-### PowerShell Encoding Rules
-
-- Save all `.ps1` scripts as **UTF-8 with BOM**.
-- Write Go source files (.go) as **UTF-8 without BOM** — `[System.IO.File]::WriteAllText($path, $content, [System.Text.UTF8Encoding]::new($false))`.
-- Never use `Set-Content` or `Out-File` for .go files — they may emit UTF-16 or BOM-mangled output.
-- When reading .go files into variables for editing, use `Get-Content -Raw -Encoding UTF8`.
-- Include `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8` at the top of every .ps1 script.
-- **Inline commands** (bash tool): every command that produces text output must start with `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;` — a new PowerShell process defaults to gb2312 (CP936), which garbles UTF-8-decoded output.
-- Prefer `pwsh`; if using `powershell.exe`, prepend UTF-8 encoding via `-Command`.
-- Use `Out-File -Append -Encoding UTF8` instead of `>>` redirection.

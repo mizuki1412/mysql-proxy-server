@@ -23,3 +23,4 @@ vendor/
 config.deploy.json
 go.work
 go.work.sum
+/.openidea/
